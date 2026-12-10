@@ -96,6 +96,7 @@ export const GET = routeHandler("internal.onvif_events.cameras", async (request,
     person_detection_enabled: boolean;
     vehicle_detection_enabled: boolean;
     vehicle_guard_mode: boolean;
+    vehicle_conf_threshold: number;
     parking_zone: unknown;
     last_ptz_at: Date | null;
     cooldown_seconds: number;
@@ -107,6 +108,7 @@ export const GET = routeHandler("internal.onvif_events.cameras", async (request,
             COALESCE(s.person_detection_enabled, true) AS person_detection_enabled,
             COALESCE(s.vehicle_detection_enabled, true) AS vehicle_detection_enabled,
             COALESCE(s.vehicle_guard_mode, false) AS vehicle_guard_mode,
+            COALESCE(s.vehicle_conf_threshold, 0.25) AS vehicle_conf_threshold,
             s.parking_zone,
             s.last_ptz_at,
             COALESCE(s.cooldown_seconds, 30) AS cooldown_seconds
@@ -126,6 +128,7 @@ export const GET = routeHandler("internal.onvif_events.cameras", async (request,
     person_detection_enabled: row.person_detection_enabled,
     vehicle_detection_enabled: row.vehicle_detection_enabled,
     vehicle_guard_mode: row.vehicle_guard_mode,
+    vehicle_conf_threshold: Number(row.vehicle_conf_threshold ?? 0.25),
     parking_zone: normalizeParkingZone(row.parking_zone),
     last_ptz_at: row.last_ptz_at ? new Date(row.last_ptz_at).toISOString() : null,
     cooldown_seconds: row.cooldown_seconds,

@@ -16,6 +16,7 @@ import aiohttp
 
 from vehicle_detector import (
     ParkedVehicleTracker,
+    VEHICLE_CONF_THRESHOLD,
     YoloOnnxDetector,
     annotate_vehicle_snapshot,
 )
@@ -33,6 +34,7 @@ RECORDING_FLUSH_MARGIN_SEC = float(os.environ.get("RECORDING_FLUSH_MARGIN_SEC", 
 VEHICLE_MAX_CONCURRENCY = max(1, int(os.environ.get("VEHICLE_MAX_CONCURRENCY", "1")))
 VEHICLE_BASELINE_REFRESH_SEC = int(os.environ.get("VEHICLE_BASELINE_REFRESH_SEC", "300"))
 VEHICLE_CONFIRM_DELAY_SEC = float(os.environ.get("VEHICLE_CONFIRM_DELAY_SEC", "2.5"))
+VEHICLE_POST_ROLL_SEC = float(os.environ.get("VEHICLE_POST_ROLL_SEC", "8.0"))
 
 INFERENCE_SEMAPHORE = asyncio.Semaphore(VEHICLE_MAX_CONCURRENCY)
 
@@ -247,8 +249,9 @@ async def capture_snapshot(rtsp_local: str, dest: Path) -> bool:
     )
 
 
-async def capture_clip_live(rtsp_local: str, dest: Path) -> bool:
+async def capture_clip_live(rtsp_local: str, dest: Path, duration_sec: float | None = None) -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    dur = float(duration_sec if duration_sec is not None else CLIP_DURATION_SEC)
     return await run_ffmpeg(
         [
             "-y",
@@ -257,14 +260,14 @@ async def capture_clip_live(rtsp_local: str, dest: Path) -> bool:
             "-i",
             rtsp_local,
             "-t",
-            str(CLIP_DURATION_SEC),
+            f"{dur:.2f}",
             "-c",
             "copy",
             "-movflags",
             "+faststart",
             str(dest),
         ],
-        timeout_sec=float(CLIP_DURATION_SEC + 15),
+        timeout_sec=dur + 15.0,
     )
 
 
@@ -302,7 +305,13 @@ async def capture_snapshot_and_clip_live(rtsp_local: str, snapshot_dest: Path, c
     return snap_ok, clip_ok
 
 
-async def capture_clip_from_recordings(stream_key: str, event_epoch: float, dest: Path) -> bool:
+async def capture_clip_from_recordings(
+    stream_key: str,
+    event_epoch: float,
+    dest: Path,
+    pre_roll_sec: float | None = None,
+    duration_sec: float | None = None,
+) -> bool:
     """
     Memotong klip [event_epoch - pre_roll, event_epoch + post_roll] langsung dari segmen fMP4
     24/7 milik MediaMTX (/recordings/<stream_key>/*.mp4) sehingga momen sebelum & saat
@@ -312,8 +321,10 @@ async def capture_clip_from_recordings(stream_key: str, event_epoch: float, dest
     if not cam_dir.is_dir():
         return False
 
-    pre_roll = min(max(0.0, CLIP_PRE_ROLL_SEC), float(CLIP_DURATION_SEC - 2))
-    post_roll = max(2.0, float(CLIP_DURATION_SEC) - pre_roll)
+    total_dur = max(4.0, float(duration_sec if duration_sec is not None else CLIP_DURATION_SEC))
+    raw_pre = float(pre_roll_sec if pre_roll_sec is not None else CLIP_PRE_ROLL_SEC)
+    pre_roll = min(max(0.0, raw_pre), total_dur - 2.0)
+    post_roll = max(2.0, total_dur - pre_roll)
     clip_start = event_epoch - pre_roll
     clip_end = event_epoch + post_roll
 
@@ -413,11 +424,24 @@ async def capture_clip_from_recordings(stream_key: str, event_epoch: float, dest
     return ok and dest.exists() and dest.stat().st_size > 4096
 
 
-async def capture_clip_synced(stream_key: str, rtsp_local: str, event_epoch: float, dest: Path) -> bool:
-    if await capture_clip_from_recordings(stream_key, event_epoch, dest):
+async def capture_clip_synced(
+    stream_key: str,
+    rtsp_local: str,
+    event_epoch: float,
+    dest: Path,
+    pre_roll_sec: float | None = None,
+    duration_sec: float | None = None,
+) -> bool:
+    if await capture_clip_from_recordings(
+        stream_key,
+        event_epoch,
+        dest,
+        pre_roll_sec=pre_roll_sec,
+        duration_sec=duration_sec,
+    ):
         return True
     print(f"[onvif-worker] fallback live RTSP clip untuk stream={stream_key}", flush=True)
-    return await capture_clip_live(rtsp_local, dest)
+    return await capture_clip_live(rtsp_local, dest, duration_sec=duration_sec)
 
 
 async def report_alert(http_session: aiohttp.ClientSession, payload: dict[str, Any]) -> None:
@@ -513,9 +537,22 @@ class CameraEventMonitor:
     def update_config(self, camera: dict[str, Any]) -> None:
         self.camera = camera
 
-    async def _run_inference(self, img_path: Path):
+    def _vehicle_monitor_active(self) -> bool:
+        return bool(self.camera.get("vehicle_detection_enabled", True)) or bool(
+            self.camera.get("vehicle_guard_mode", False)
+        )
+
+    def _vehicle_conf_threshold(self) -> float:
+        raw = self.camera.get("vehicle_conf_threshold")
+        try:
+            val = float(raw) if raw is not None else VEHICLE_CONF_THRESHOLD
+        except (TypeError, ValueError):
+            val = VEHICLE_CONF_THRESHOLD
+        return min(0.95, max(0.10, val))
+
+    async def _run_inference(self, img_path: Path, vehicle_conf_threshold: float | None = None):
         async with INFERENCE_SEMAPHORE:
-            return await asyncio.to_thread(self.detector.detect, img_path)
+            return await asyncio.to_thread(self.detector.detect, img_path, vehicle_conf_threshold)
 
     async def baseline_refresh_loop(self) -> None:
         """
@@ -527,7 +564,7 @@ class CameraEventMonitor:
             try:
                 if (
                     self.detector.available
-                    and self.camera.get("vehicle_detection_enabled", True)
+                    and self._vehicle_monitor_active()
                     and not self._vehicle_check_running
                 ):
                     now_mono = time.monotonic()
@@ -535,15 +572,17 @@ class CameraEventMonitor:
                         device_id = self.camera["device_id"]
                         rtsp_local = f"{MEDIAMTX_RTSP_BASE}/{self.camera['stream_key']}"
                         tmp_path = EVIDENCE_DIR / device_id / f"_baseline_{uuid.uuid4().hex[:8]}.jpg"
+                        conf_thresh = self._vehicle_conf_threshold()
                         try:
                             if await capture_snapshot(rtsp_local, tmp_path):
-                                dets = await self._run_inference(tmp_path)
+                                dets = await self._run_inference(tmp_path, conf_thresh)
                                 await asyncio.to_thread(
                                     self.vehicle_tracker.refresh_baseline,
                                     dets,
                                     tmp_path,
                                     self.camera.get("parking_zone"),
                                     self.camera.get("last_ptz_at"),
+                                    conf_thresh,
                                 )
                         finally:
                             tmp_path.unlink(missing_ok=True)
@@ -561,8 +600,10 @@ class CameraEventMonitor:
         stream_key = self.camera["stream_key"]
         rtsp_local = f"{MEDIAMTX_RTSP_BASE}/{stream_key}"
         parking_zone = self.camera.get("parking_zone")
+        vehicle_enabled = bool(self.camera.get("vehicle_detection_enabled", True))
         guard_mode = bool(self.camera.get("vehicle_guard_mode", False))
         last_ptz_at = self.camera.get("last_ptz_at")
+        conf_thresh = self._vehicle_conf_threshold()
 
         tmp_frame1 = EVIDENCE_DIR / device_id / f"_vcheck_{uuid.uuid4().hex[:8]}.jpg"
         trigger_epoch = time.time()
@@ -570,7 +611,7 @@ class CameraEventMonitor:
             if not await capture_snapshot(rtsp_local, tmp_frame1):
                 return
 
-            dets1 = await self._run_inference(tmp_frame1)
+            dets1 = await self._run_inference(tmp_frame1, conf_thresh)
             eval1 = await asyncio.to_thread(
                 self.vehicle_tracker.evaluate,
                 dets1,
@@ -578,6 +619,8 @@ class CameraEventMonitor:
                 parking_zone,
                 guard_mode,
                 last_ptz_at,
+                conf_thresh,
+                vehicle_enabled,
             )
             if not eval1 or not eval1.should_alert:
                 return
@@ -591,11 +634,12 @@ class CameraEventMonitor:
             snapshot_abs = EVIDENCE_DIR / snapshot_rel
             clip_abs = EVIDENCE_DIR / clip_rel
 
+            confirm_epoch = time.time()
             snap_ok = await capture_snapshot(rtsp_local, snapshot_abs)
             if not snap_ok:
                 return
 
-            dets2 = await self._run_inference(snapshot_abs)
+            dets2 = await self._run_inference(snapshot_abs, conf_thresh)
             eval2 = await asyncio.to_thread(
                 self.vehicle_tracker.evaluate,
                 dets2,
@@ -603,16 +647,30 @@ class CameraEventMonitor:
                 parking_zone,
                 guard_mode,
                 last_ptz_at,
+                conf_thresh,
+                vehicle_enabled,
             )
             if not eval2 or not eval2.should_alert:
                 snapshot_abs.unlink(missing_ok=True)
                 return
 
-            # Terkonfirmasi! Simpan baseline sebelum snapshot ditimpa kotak anotasi, lalu potong klip 10 detik
+            # Terkonfirmasi! Simpan baseline sebelum snapshot ditimpa kotak anotasi, lalu potong klip
+            # yang mencakup momen sebelum trigger, saat konfirmasi, serta post-roll pasca-kejadian.
             self.last_alert_ts["vehicle"] = time.monotonic()
             await asyncio.to_thread(self.vehicle_tracker.commit_baseline, eval2.vehicles_in_zone, snapshot_abs)
             await asyncio.to_thread(annotate_vehicle_snapshot, snapshot_abs, eval2, parking_zone)
-            clip_ok = await capture_clip_synced(stream_key, rtsp_local, trigger_epoch, clip_abs)
+
+            pre_roll = min(10.0, max(4.0, (confirm_epoch - trigger_epoch) + 4.0))
+            post_roll = max(4.0, VEHICLE_POST_ROLL_SEC)
+            vehicle_clip_duration = pre_roll + post_roll
+            clip_ok = await capture_clip_synced(
+                stream_key,
+                rtsp_local,
+                confirm_epoch,
+                clip_abs,
+                pre_roll_sec=pre_roll,
+                duration_sec=vehicle_clip_duration,
+            )
 
             evidence_status = "ready" if (snap_ok or clip_ok) else "failed"
             payload = {
@@ -623,7 +681,7 @@ class CameraEventMonitor:
                 "occurred_at": occurred_at,
                 "snapshot_path": snapshot_rel if snapshot_abs.exists() else None,
                 "clip_path": clip_rel if clip_ok and clip_abs.exists() else None,
-                "clip_duration_seconds": CLIP_DURATION_SEC if clip_ok else None,
+                "clip_duration_seconds": int(round(vehicle_clip_duration)) if clip_ok else None,
                 "evidence_status": evidence_status,
                 "metadata": {
                     "sub_type": eval2.sub_type,
@@ -699,7 +757,7 @@ class CameraEventMonitor:
                     if (
                         parsed_events
                         and self.detector.available
-                        and self.camera.get("vehicle_detection_enabled", True)
+                        and self._vehicle_monitor_active()
                         and not self._vehicle_check_running
                         and (now_mono - self.last_alert_ts.get("vehicle", 0.0) >= cooldown)
                     ):

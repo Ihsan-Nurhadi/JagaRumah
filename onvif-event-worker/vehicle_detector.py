@@ -248,7 +248,7 @@ class YoloOnnxDetector:
             print(f"[vehicle-ai] gagal memuat model ONNX: {exc}", flush=True)
             self.session = None
 
-    def detect(self, image_path: Path) -> list[Detection]:
+    def detect(self, image_path: Path, vehicle_conf_threshold: float | None = None) -> list[Detection]:
         if not self.available or not image_path.exists():
             return []
 
@@ -290,7 +290,8 @@ class YoloOnnxDetector:
 
         # Gunakan ambang terpisah: person lebih ketat (0.50) agar jok motor tidak dikira orang,
         # sedangkan kendaraan mengizinkan skor re-check (0.18) agar motor hitam sudut tinggi lebih stabil.
-        min_vehicle_conf = min(VEHICLE_CONF_THRESHOLD, VEHICLE_RECHECK_CONF_THRESHOLD)
+        eff_vehicle_thresh = float(vehicle_conf_threshold) if vehicle_conf_threshold is not None else VEHICLE_CONF_THRESHOLD
+        min_vehicle_conf = min(eff_vehicle_thresh, VEHICLE_RECHECK_CONF_THRESHOLD)
         is_person_valid = (class_ids == COCO_PERSON_ID) & (confidences >= PERSON_CONF_THRESHOLD)
         is_vehicle_valid = np.isin(class_ids, list(COCO_VEHICLE_CLASSES.keys())) & (confidences >= min_vehicle_conf)
         mask = is_person_valid | is_vehicle_valid
@@ -384,13 +385,14 @@ class ParkedVehicleTracker:
         image_path: Path | None,
         parking_zone: dict[str, float] | None,
         last_ptz_at: str | None,
+        conf_threshold: float = VEHICLE_CONF_THRESHOLD,
     ) -> None:
         if self._handle_ptz_grace(last_ptz_at):
             return
         vehicles = [
             d for d in detections
             if d.class_id in COCO_VEHICLE_CLASSES
-            and d.confidence >= VEHICLE_CONF_THRESHOLD
+            and d.confidence >= conf_threshold
             and box_in_zone(d, parking_zone)
         ]
         self.baseline = self._build_entries(vehicles, image_path)
@@ -403,6 +405,8 @@ class ParkedVehicleTracker:
         parking_zone: dict[str, float] | None,
         guard_mode: bool,
         last_ptz_at: str | None,
+        conf_threshold: float = VEHICLE_CONF_THRESHOLD,
+        alert_on_enter: bool = True,
     ) -> VehicleEvaluation | None:
         if self._handle_ptz_grace(last_ptz_at):
             return None
@@ -412,7 +416,7 @@ class ParkedVehicleTracker:
             d for d in detections
             if d.class_id in COCO_VEHICLE_CLASSES and box_in_zone(d, parking_zone)
         ]
-        strong_vehicles = [d for d in all_vehicles if d.confidence >= VEHICLE_CONF_THRESHOLD]
+        strong_vehicles = [d for d in all_vehicles if d.confidence >= conf_threshold]
         persons = [
             d for d in detections
             if d.class_id == COCO_PERSON_ID and d.confidence >= PERSON_CONF_THRESHOLD
@@ -472,10 +476,10 @@ class ParkedVehicleTracker:
             else:
                 truly_missing_base.append(b_idx)
 
-        # Kendaraan baru hanya dihitung bila confidence >= VEHICLE_CONF_THRESHOLD (0.25)
+        # Kendaraan baru hanya dihitung bila confidence >= conf_threshold
         new_cur_indices = [
             i for i in range(len(all_vehicles))
-            if i not in matched_cur and all_vehicles[i].confidence >= VEHICLE_CONF_THRESHOLD
+            if i not in matched_cur and all_vehicles[i].confidence >= conf_threshold
         ]
 
         # Gabungkan daftar kendaraan efektif di zona (yang terdeteksi YOLO + yang masih terverifikasi visual)
@@ -519,6 +523,12 @@ class ParkedVehicleTracker:
             highlighted = list(range(count_after))
 
         if not sub_type:
+            return None
+
+        # Pada Mode Jaga Parkir stand-alone (alert_on_enter=False), abaikan notifikasi masuk/terdeteksi baru
+        # namun tetap perbarui baseline agar kendaraan yang baru parkir langsung ikut dijaga.
+        if sub_type in ("entered", "detected") and not alert_on_enter:
+            self.baseline = self._build_entries(effective_vehicles, image_path)
             return None
 
         primary = (

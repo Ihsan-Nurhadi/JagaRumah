@@ -14,6 +14,7 @@ const patchSchema = z.object({
   person_detection_enabled: z.boolean(),
   vehicle_detection_enabled: z.boolean().optional().default(true),
   vehicle_guard_mode: z.boolean().optional().default(false),
+  vehicle_conf_threshold: z.number().min(0.1).max(0.95).optional().default(0.25),
   parking_zone: parkingZoneSchema.nullable().optional(),
   notifications_enabled: z.boolean(),
   cooldown_seconds: z.number().int().min(5).max(3600),
@@ -34,6 +35,7 @@ export const GET = routeHandler("admin.devices.alert_settings.get", async (_requ
     person_detection_enabled: boolean;
     vehicle_detection_enabled: boolean;
     vehicle_guard_mode: boolean;
+    vehicle_conf_threshold: number;
     parking_zone: unknown;
     notifications_enabled: boolean;
     cooldown_seconds: number;
@@ -42,6 +44,7 @@ export const GET = routeHandler("admin.devices.alert_settings.get", async (_requ
             person_detection_enabled,
             vehicle_detection_enabled,
             vehicle_guard_mode,
+            vehicle_conf_threshold,
             parking_zone,
             notifications_enabled,
             cooldown_seconds
@@ -58,6 +61,7 @@ export const GET = routeHandler("admin.devices.alert_settings.get", async (_requ
             person_detection_enabled: settings.person_detection_enabled,
             vehicle_detection_enabled: settings.vehicle_detection_enabled,
             vehicle_guard_mode: settings.vehicle_guard_mode,
+            vehicle_conf_threshold: Number(settings.vehicle_conf_threshold ?? 0.25),
             parking_zone: normalizeParkingZone(settings.parking_zone),
             notifications_enabled: settings.notifications_enabled,
             cooldown_seconds: settings.cooldown_seconds,
@@ -67,6 +71,7 @@ export const GET = routeHandler("admin.devices.alert_settings.get", async (_requ
             person_detection_enabled: true,
             vehicle_detection_enabled: true,
             vehicle_guard_mode: false,
+            vehicle_conf_threshold: 0.25,
             parking_zone: null,
             notifications_enabled: true,
             cooldown_seconds: 30,
@@ -99,17 +104,19 @@ export const PATCH = routeHandler("admin.devices.alert_settings.patch", async (r
        person_detection_enabled,
        vehicle_detection_enabled,
        vehicle_guard_mode,
+       vehicle_conf_threshold,
        parking_zone,
        notifications_enabled,
        cooldown_seconds,
        updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, now())
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, now())
      ON CONFLICT (device_id) DO UPDATE SET
        motion_detection_enabled = EXCLUDED.motion_detection_enabled,
        person_detection_enabled = EXCLUDED.person_detection_enabled,
        vehicle_detection_enabled = EXCLUDED.vehicle_detection_enabled,
        vehicle_guard_mode = EXCLUDED.vehicle_guard_mode,
-       parking_zone = CASE WHEN $9::boolean THEN $6::jsonb ELSE camera_alert_settings.parking_zone END,
+       vehicle_conf_threshold = EXCLUDED.vehicle_conf_threshold,
+       parking_zone = CASE WHEN $10::boolean THEN $7::jsonb ELSE camera_alert_settings.parking_zone END,
        notifications_enabled = EXCLUDED.notifications_enabled,
        cooldown_seconds = EXCLUDED.cooldown_seconds,
        updated_at = now()
@@ -120,6 +127,7 @@ export const PATCH = routeHandler("admin.devices.alert_settings.patch", async (r
       input.person_detection_enabled,
       input.vehicle_detection_enabled,
       input.vehicle_guard_mode,
+      input.vehicle_conf_threshold,
       zoneJson,
       input.notifications_enabled,
       input.cooldown_seconds,

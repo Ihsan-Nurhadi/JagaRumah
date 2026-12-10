@@ -1047,6 +1047,7 @@ type DeviceAlertSettings = {
   person_detection_enabled: boolean;
   vehicle_detection_enabled: boolean;
   vehicle_guard_mode: boolean;
+  vehicle_conf_threshold: number;
   parking_zone: ParkingZoneBox | null;
   notifications_enabled: boolean;
   cooldown_seconds: number;
@@ -1065,6 +1066,7 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
     person_detection_enabled: true,
     vehicle_detection_enabled: true,
     vehicle_guard_mode: false,
+    vehicle_conf_threshold: 0.25,
     parking_zone: null,
     notifications_enabled: true,
     cooldown_seconds: 30,
@@ -1080,6 +1082,7 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
         person_detection_enabled: settingsQuery.data.settings.person_detection_enabled,
         vehicle_detection_enabled: settingsQuery.data.settings.vehicle_detection_enabled ?? true,
         vehicle_guard_mode: settingsQuery.data.settings.vehicle_guard_mode ?? false,
+        vehicle_conf_threshold: settingsQuery.data.settings.vehicle_conf_threshold ?? 0.25,
         parking_zone: settingsQuery.data.settings.parking_zone ?? null,
         notifications_enabled: settingsQuery.data.settings.notifications_enabled,
         cooldown_seconds: settingsQuery.data.settings.cooldown_seconds,
@@ -1145,7 +1148,6 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
                   setForm((f) => ({
                     ...f,
                     vehicle_detection_enabled: e.target.checked,
-                    vehicle_guard_mode: e.target.checked ? f.vehicle_guard_mode : false,
                   }))
                 }
               />
@@ -1155,12 +1157,9 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
               <input
                 type="checkbox"
                 checked={form.vehicle_guard_mode}
-                disabled={!form.vehicle_detection_enabled}
                 onChange={(e) => setForm((f) => ({ ...f, vehicle_guard_mode: e.target.checked }))}
               />
-              <span className={!form.vehicle_detection_enabled ? "text-muted-foreground" : undefined}>
-                Mode Jaga Parkir (Anti-Maling)
-              </span>
+              <span>Mode Jaga Parkir (Anti-Maling)</span>
             </label>
             <label className="flex items-center gap-2 text-sm">
               <input
@@ -1183,6 +1182,23 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
                 className="border-input bg-background w-20 rounded border px-2 py-1 text-sm"
               />
             </label>
+            <label className="flex items-center gap-2 text-sm">
+              <span>Threshold Motor (%):</span>
+              <input
+                type="number"
+                min={10}
+                max={95}
+                step={5}
+                disabled={!form.vehicle_detection_enabled && !form.vehicle_guard_mode}
+                value={Math.round(form.vehicle_conf_threshold * 100)}
+                onChange={(e) => {
+                  const pct = Number.parseInt(e.target.value, 10);
+                  const clamped = Number.isFinite(pct) ? Math.min(95, Math.max(10, pct)) : 25;
+                  setForm((f) => ({ ...f, vehicle_conf_threshold: Number((clamped / 100).toFixed(2)) }));
+                }}
+                className="border-input bg-background w-20 rounded border px-2 py-1 text-sm disabled:opacity-50"
+              />
+            </label>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
@@ -1201,7 +1217,7 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
               <Button
                 type="button"
                 variant="outline"
-                disabled={!form.vehicle_detection_enabled}
+                disabled={!form.vehicle_detection_enabled && !form.vehicle_guard_mode}
                 onClick={() => setZoneDialogOpen(true)}
               >
                 Atur Zona Parkir
