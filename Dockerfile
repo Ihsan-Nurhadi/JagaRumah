@@ -14,6 +14,8 @@ COPY . .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
+ENV NODE_OPTIONS="--max-old-space-size=1536"
+ENV RAYON_NUM_THREADS=1
 RUN npm run build
 
 # Stage 3: Runner
