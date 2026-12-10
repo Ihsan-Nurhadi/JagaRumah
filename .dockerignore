@@ -5,6 +5,11 @@ node_modules
 .cache
 .config
 .hermes
+recordings
+evidence
+talk-tmp
+onvif-event-worker
+tapo-talk-worker
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

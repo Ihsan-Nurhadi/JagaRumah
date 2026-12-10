@@ -8,6 +8,11 @@ const nextConfig: NextConfig = {
   */
   output: "standalone",
   outputFileTracingIncludes: { "/**": ["db/certs/**"] },
+  experimental: {
+    webpackMemoryOptimizations: true,
+    cpus: 1,
+    workerThreads: false,
+  },
 };
 
 export default nextConfig;

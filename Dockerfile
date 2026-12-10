@@ -14,9 +14,8 @@ COPY . .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
-ENV NODE_OPTIONS="--max-old-space-size=1536"
-ENV RAYON_NUM_THREADS=1
-RUN npm run build
+ENV NODE_OPTIONS="--max-old-space-size=2048"
+RUN npx next build --webpack
 
 # Stage 3: Runner
 FROM node:22-alpine AS runner
