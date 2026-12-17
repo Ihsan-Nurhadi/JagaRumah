@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 import os
@@ -27,17 +27,7 @@ COCO_VEHICLE_CLASSES: dict[int, str] = {
 }
 TRACKED_CLASS_IDS = {COCO_PERSON_ID, *COCO_VEHICLE_CLASSES.keys()}
 
-VEHICLE_MODEL_PATH = os.environ.get("VEHICLE_MODEL_PATH", "/app/models/yolo11s.onnx")
-CUSTOM_VEHICLE_MODEL_PATH = os.environ.get("CUSTOM_VEHICLE_MODEL_PATH", "/app/models/vehicles_yolo11s.onnx")
-CUSTOM_VEHICLE_CLASSES: dict[int, str] = {
-    0: "ambulance",
-    1: "bus",
-    2: "car",
-    3: "motorcycle",
-    4: "truck",
-}
-CUSTOM_CLASS_ID_OFFSET = 1000
-ENABLE_COCO_PERSON_YOLO = os.environ.get("ENABLE_COCO_PERSON_YOLO", "false").strip().lower() in {"1", "true", "yes"}
+VEHICLE_MODEL_PATH = os.environ.get("VEHICLE_MODEL_PATH", "/app/models/yolo11s-seg.onnx")
 ONNX_INTRA_THREADS = int(os.environ.get("ONNX_INTRA_THREADS", "1"))
 VEHICLE_CONF_THRESHOLD = float(os.environ.get("VEHICLE_CONF_THRESHOLD", "0.25"))
 VEHICLE_RECHECK_CONF_THRESHOLD = float(os.environ.get("VEHICLE_RECHECK_CONF_THRESHOLD", "0.18"))
@@ -60,6 +50,7 @@ class Detection:
     y1: float
     x2: float
     y2: float
+    mask: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def cx(self) -> float:
@@ -213,93 +204,61 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
 
 
 def is_vehicle_detection(det: Detection) -> bool:
-    return det.class_id in COCO_VEHICLE_CLASSES or det.class_id >= CUSTOM_CLASS_ID_OFFSET
+    return det.class_id in COCO_VEHICLE_CLASSES
 
 
 class YoloOnnxDetector:
     """
-    Detektor YOLO11s berbasis ONNX Runtime CPU.
-    Dikonfigurasi khusus agar hemat CPU & RAM pada VPS 2 vCPU (~100-150 MB RAM).
-    Mendukung mode hybrid: model COCO terpasang untuk deteksi 'person' dan model
-    kustom (jika tersedia) untuk deteksi kendaraan.
+    Detektor tunggal YOLO11s-seg (atau YOLO11s) berbasis ONNX Runtime CPU.
+    Dikonfigurasi khusus agar hemat CPU & RAM pada VPS tanpa GPU.
     """
 
-    def __init__(
-        self,
-        model_path: str = VEHICLE_MODEL_PATH,
-        custom_vehicle_model_path: str = CUSTOM_VEHICLE_MODEL_PATH,
-    ) -> None:
+    def __init__(self, model_path: str = VEHICLE_MODEL_PATH) -> None:
         self.model_path = Path(model_path)
-        self.custom_vehicle_model_path = Path(custom_vehicle_model_path)
         self.session: Any = None
         self.input_name: str = ""
-        self.input_height: int = 640
+        self.input_height: int = 480
         self.input_width: int = 640
-        self.vehicle_session: Any = None
-        self.vehicle_input_name: str = ""
-        self.vehicle_input_height: int = 416
-        self.vehicle_input_width: int = 416
         self._load()
 
     @property
     def available(self) -> bool:
-        return self.session is not None or self.vehicle_session is not None
-
-    def _create_session(self, path: Path, label: str, default_size: int) -> tuple[Any, str, int, int]:
-        if ort is None or not path.exists():
-            return None, "", default_size, default_size
-        try:
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = max(1, ONNX_INTRA_THREADS)
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            session = ort.InferenceSession(
-                str(path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            inp = session.get_inputs()[0]
-            in_name = inp.name
-            in_h, in_w = default_size, default_size
-            if len(inp.shape) == 4:
-                if isinstance(inp.shape[2], int):
-                    in_h = int(inp.shape[2])
-                if isinstance(inp.shape[3], int):
-                    in_w = int(inp.shape[3])
-            print(
-                f"[vehicle-ai] model {label} {path.name} dimuat (input={in_w}x{in_h}, threads={ONNX_INTRA_THREADS})",
-                flush=True,
-            )
-            return session, in_name, in_h, in_w
-        except Exception as exc:
-            print(f"[vehicle-ai] gagal memuat model ONNX {label} ({path}): {exc}", flush=True)
-            return None, "", default_size, default_size
+        return self.session is not None
 
     def _load(self) -> None:
         if ort is None:
             print("[vehicle-ai] onnxruntime belum terinstal, deteksi kendaraan AI dinonaktifkan.", flush=True)
             return
-        if self.custom_vehicle_model_path.exists():
-            (
-                self.vehicle_session,
-                self.vehicle_input_name,
-                self.vehicle_input_height,
-                self.vehicle_input_width,
-            ) = self._create_session(self.custom_vehicle_model_path, "kendaraan-kustom", 416)
-
-        if not ENABLE_COCO_PERSON_YOLO and self.vehicle_session is not None:
-            print("[vehicle-ai] mode ringan: hanya memakai model kendaraan kustom (YOLO person COCO dinonaktifkan).", flush=True)
-            return
-
         if not self.model_path.exists():
-            print(f"[vehicle-ai] model tidak ditemukan di {self.model_path}, deteksi person/COCO dinonaktifkan.", flush=True)
-        else:
-            self.session, self.input_name, self.input_height, self.input_width = self._create_session(
-                self.model_path, "COCO", 640
+            print(f"[vehicle-ai] model tidak ditemukan di {self.model_path}, deteksi kendaraan AI dinonaktifkan.", flush=True)
+            return
+        try:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = max(1, ONNX_INTRA_THREADS)
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self.session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
             )
+            inp = self.session.get_inputs()[0]
+            self.input_name = inp.name
+            if len(inp.shape) == 4:
+                if isinstance(inp.shape[2], int):
+                    self.input_height = int(inp.shape[2])
+                if isinstance(inp.shape[3], int):
+                    self.input_width = int(inp.shape[3])
+            print(
+                f"[vehicle-ai] model {self.model_path.name} dimuat (input={self.input_width}x{self.input_height}, threads={ONNX_INTRA_THREADS})",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[vehicle-ai] gagal memuat model ONNX ({self.model_path}): {exc}", flush=True)
+            self.session = None
 
     @staticmethod
-    def _preprocess(rgb: Image.Image, in_w: int, in_h: int) -> tuple[np.ndarray, float, int, int]:
+    def _preprocess(rgb: Image.Image, in_w: int, in_h: int) -> tuple[np.ndarray, float, int, int, int, int]:
         orig_w, orig_h = rgb.size
         scale = min(in_w / orig_w, in_h / orig_h)
         new_w = max(1, int(round(orig_w * scale)))
@@ -313,77 +272,7 @@ class YoloOnnxDetector:
 
         arr = np.asarray(canvas, dtype=np.float32) / 255.0
         tensor = np.transpose(arr, (2, 0, 1))[None, ...]
-        return tensor, scale, pad_x, pad_y
-
-    @staticmethod
-    def _run_yolo(
-        session: Any,
-        input_name: str,
-        in_w: int,
-        in_h: int,
-        rgb: Image.Image,
-        min_cols: int,
-        allowed_class_names: dict[int, str],
-        thresholds: dict[int, float],
-        class_id_offset: int = 0,
-    ) -> list[Detection]:
-        orig_w, orig_h = rgb.size
-        tensor, scale, pad_x, pad_y = YoloOnnxDetector._preprocess(rgb, in_w, in_h)
-        outputs = session.run(None, {input_name: tensor})
-        pred = outputs[0]
-        if pred.ndim == 3:
-            pred = pred[0]
-        # Format standar YOLOv8/YOLO11 adalah (4+nc, N) -> transpose ke (N, 4+nc)
-        if pred.shape[0] < pred.shape[1]:
-            pred = pred.T
-        if pred.shape[1] < min_cols:
-            return []
-
-        boxes_xywh = pred[:, :4]
-        class_scores = pred[:, 4:]
-        class_ids = np.argmax(class_scores, axis=1)
-        confidences = class_scores[np.arange(len(class_ids)), class_ids]
-
-        mask = np.zeros(len(class_ids), dtype=bool)
-        for cid, thresh in thresholds.items():
-            mask |= (class_ids == cid) & (confidences >= thresh)
-        if not np.any(mask):
-            return []
-
-        boxes_xywh = boxes_xywh[mask]
-        class_ids = class_ids[mask]
-        confidences = confidences[mask]
-
-        cx = boxes_xywh[:, 0]
-        cy = boxes_xywh[:, 1]
-        bw = boxes_xywh[:, 2]
-        bh = boxes_xywh[:, 3]
-        x1 = np.clip((cx - bw * 0.5 - pad_x) / scale, 0.0, float(orig_w)) / orig_w
-        y1 = np.clip((cy - bh * 0.5 - pad_y) / scale, 0.0, float(orig_h)) / orig_h
-        x2 = np.clip((cx + bw * 0.5 - pad_x) / scale, 0.0, float(orig_w)) / orig_w
-        y2 = np.clip((cy + bh * 0.5 - pad_y) / scale, 0.0, float(orig_h)) / orig_h
-
-        xyxy = np.stack([x1, y1, x2, y2], axis=1)
-        detections: list[Detection] = []
-        for cid in np.unique(class_ids):
-            cid_int = int(cid)
-            idx = np.where(class_ids == cid)[0]
-            kept = _nms(xyxy[idx], confidences[idx], VEHICLE_NMS_IOU)
-            name = allowed_class_names.get(cid_int, "vehicle")
-            for k in kept:
-                b = xyxy[idx[k]]
-                detections.append(
-                    Detection(
-                        class_id=class_id_offset + cid_int,
-                        class_name=name,
-                        confidence=float(confidences[idx[k]]),
-                        x1=float(b[0]),
-                        y1=float(b[1]),
-                        x2=float(b[2]),
-                        y2=float(b[3]),
-                    )
-                )
-        return detections
+        return tensor, scale, pad_x, pad_y, new_w, new_h
 
     def detect(self, image_path: Path, vehicle_conf_threshold: float | None = None) -> list[Detection]:
         if not self.available or not image_path.exists():
@@ -395,48 +284,100 @@ class YoloOnnxDetector:
             if orig_w <= 0 or orig_h <= 0:
                 return []
 
-            eff_vehicle_thresh = float(vehicle_conf_threshold) if vehicle_conf_threshold is not None else VEHICLE_CONF_THRESHOLD
-            min_vehicle_conf = min(eff_vehicle_thresh, VEHICLE_RECHECK_CONF_THRESHOLD)
-            detections: list[Detection] = []
+            in_w, in_h = self.input_width, self.input_height
+            tensor, scale, pad_x, pad_y, new_w, new_h = self._preprocess(rgb, in_w, in_h)
 
-            if self.session is not None:
-                coco_thresholds: dict[int, float] = {COCO_PERSON_ID: PERSON_CONF_THRESHOLD}
-                coco_names: dict[int, str] = {COCO_PERSON_ID: "person"}
-                # Jika model kendaraan kustom belum ada, fallback ke deteksi kendaraan COCO bawaan
-                if self.vehicle_session is None:
-                    for cid, cname in COCO_VEHICLE_CLASSES.items():
-                        coco_thresholds[cid] = min_vehicle_conf
-                        coco_names[cid] = cname
-                detections.extend(
-                    self._run_yolo(
-                        self.session,
-                        self.input_name,
-                        self.input_width,
-                        self.input_height,
-                        rgb,
-                        84,
-                        coco_names,
-                        coco_thresholds,
+        outputs = self.session.run(None, {self.input_name: tensor})
+        pred = outputs[0]
+        if pred.ndim == 3:
+            pred = pred[0]
+        # Format standar YOLOv11 adalah (4+80[+32], N) -> transpose ke (N, 4+80[+32])
+        if pred.shape[0] < pred.shape[1]:
+            pred = pred.T
+        if pred.shape[1] < 84:
+            return []
+
+        is_seg = len(outputs) > 1 and pred.shape[1] > 84
+        boxes_xywh = pred[:, :4]
+        class_scores = pred[:, 4:84]
+        mask_coeffs = pred[:, 84:] if is_seg else None
+
+        class_ids = np.argmax(class_scores, axis=1)
+        confidences = class_scores[np.arange(len(class_ids)), class_ids]
+
+        eff_vehicle_thresh = float(vehicle_conf_threshold) if vehicle_conf_threshold is not None else VEHICLE_CONF_THRESHOLD
+        min_vehicle_conf = min(eff_vehicle_thresh, VEHICLE_RECHECK_CONF_THRESHOLD)
+        mask = np.isin(class_ids, list(COCO_VEHICLE_CLASSES.keys())) & (confidences >= min_vehicle_conf)
+        if not np.any(mask):
+            return []
+
+        boxes_xywh = boxes_xywh[mask]
+        class_ids = class_ids[mask]
+        confidences = confidences[mask]
+        if mask_coeffs is not None:
+            mask_coeffs = mask_coeffs[mask]
+
+        cx = boxes_xywh[:, 0]
+        cy = boxes_xywh[:, 1]
+        bw = boxes_xywh[:, 2]
+        bh = boxes_xywh[:, 3]
+        x1 = np.clip((cx - bw * 0.5 - pad_x) / scale, 0.0, float(orig_w)) / orig_w
+        y1 = np.clip((cy - bh * 0.5 - pad_y) / scale, 0.0, float(orig_h)) / orig_h
+        x2 = np.clip((cx + bw * 0.5 - pad_x) / scale, 0.0, float(orig_w)) / orig_w
+        y2 = np.clip((cy + bh * 0.5 - pad_y) / scale, 0.0, float(orig_h)) / orig_h
+
+        xyxy = np.stack([x1, y1, x2, y2], axis=1)
+
+        protos_flat = None
+        mh = mw = 0
+        if is_seg:
+            protos = outputs[1][0]
+            if protos.ndim == 3:
+                c_dim, mh, mw = protos.shape
+                protos_flat = protos.reshape(c_dim, -1)
+
+        detections: list[Detection] = []
+        for cid in np.unique(class_ids):
+            cid_int = int(cid)
+            idx = np.where(class_ids == cid)[0]
+            kept = _nms(xyxy[idx], confidences[idx], VEHICLE_NMS_IOU)
+            name = COCO_VEHICLE_CLASSES.get(cid_int, "vehicle")
+            for k in kept:
+                j = idx[k]
+                b = xyxy[j]
+                seg_mask: np.ndarray | None = None
+                if protos_flat is not None and mask_coeffs is not None:
+                    raw = mask_coeffs[j] @ protos_flat
+                    raw = 1.0 / (1.0 + np.exp(-np.clip(raw, -50.0, 50.0)))
+                    raw_2d = raw.reshape(mh, mw)
+                    m_img = Image.fromarray((raw_2d * 255.0).astype(np.uint8), mode="L").resize(
+                        (in_w, in_h), Image.Resampling.BILINEAR
+                    )
+                    m_crop = m_img.crop((pad_x, pad_y, pad_x + new_w, pad_y + new_h)).resize(
+                        (orig_w, orig_h), Image.Resampling.BILINEAR
+                    )
+                    m_bool = np.asarray(m_crop) > 127
+                    bx1 = max(0, min(orig_w, int(round(float(b[0]) * orig_w))))
+                    by1 = max(0, min(orig_h, int(round(float(b[1]) * orig_h))))
+                    bx2 = max(bx1, min(orig_w, int(round(float(b[2]) * orig_w))))
+                    by2 = max(by1, min(orig_h, int(round(float(b[3]) * orig_h))))
+                    box_clip = np.zeros((orig_h, orig_w), dtype=bool)
+                    box_clip[by1:by2, bx1:bx2] = True
+                    seg_mask = m_bool & box_clip
+
+                detections.append(
+                    Detection(
+                        class_id=cid_int,
+                        class_name=name,
+                        confidence=float(confidences[j]),
+                        x1=float(b[0]),
+                        y1=float(b[1]),
+                        x2=float(b[2]),
+                        y2=float(b[3]),
+                        mask=seg_mask,
                     )
                 )
-
-            if self.vehicle_session is not None:
-                custom_thresholds = {cid: min_vehicle_conf for cid in CUSTOM_VEHICLE_CLASSES}
-                detections.extend(
-                    self._run_yolo(
-                        self.vehicle_session,
-                        self.vehicle_input_name,
-                        self.vehicle_input_width,
-                        self.vehicle_input_height,
-                        rgb,
-                        4 + len(CUSTOM_VEHICLE_CLASSES),
-                        CUSTOM_VEHICLE_CLASSES,
-                        custom_thresholds,
-                        class_id_offset=CUSTOM_CLASS_ID_OFFSET,
-                    )
-                )
-
-            return detections
+        return detections
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -674,45 +615,65 @@ def annotate_vehicle_snapshot(
         return
     try:
         with Image.open(image_path) as img:
-            rgb = img.convert("RGB")
-            w, h = rgb.size
-            draw = ImageDraw.Draw(rgb)
+            base = img.convert("RGBA")
+            w, h = base.size
+            overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+            mask_arr = np.zeros((h, w, 4), dtype=np.uint8)
+            has_mask = False
+
+            for idx, v in enumerate(evaluation.vehicles_in_zone):
+                if v.mask is not None and v.mask.shape == (h, w):
+                    has_mask = True
+                    is_alert = idx in evaluation.highlighted_indices
+                    mask_arr[v.mask] = [239, 68, 68, 135] if is_alert else [249, 115, 22, 130]
+
+            if has_mask:
+                overlay = Image.alpha_composite(overlay, Image.fromarray(mask_arr, mode="RGBA"))
+
+            draw = ImageDraw.Draw(overlay)
 
             if parking_zone:
                 zx1 = int(float(parking_zone["x1"]) * w)
                 zy1 = int(float(parking_zone["y1"]) * h)
                 zx2 = int(float(parking_zone["x2"]) * w)
                 zy2 = int(float(parking_zone["y2"]) * h)
-                draw.rectangle([zx1, zy1, zx2, zy2], outline=(34, 211, 238), width=3)
-                draw.text((zx1 + 6, max(4, zy1 + 4)), "ZONA PARKIR", fill=(34, 211, 238))
+                draw.rectangle([zx1, zy1, zx2, zy2], outline=(34, 211, 238, 255), width=3)
+                draw.text((zx1 + 6, max(4, zy1 + 4)), "ZONA PARKIR", fill=(34, 211, 238, 255))
 
             # Gambar posisi baseline (hijau) bila motor bergeser/hilang
             if evaluation.sub_type in ("moved", "missing"):
                 for b in evaluation.baseline_snapshot:
                     draw.rectangle(
                         [int(b.x1 * w), int(b.y1 * h), int(b.x2 * w), int(b.y2 * h)],
-                        outline=(34, 197, 94),
+                        outline=(34, 197, 94, 235),
                         width=2,
                     )
 
-            for p in evaluation.persons:
-                px1, py1, px2, py2 = int(p.x1 * w), int(p.y1 * h), int(p.x2 * w), int(p.y2 * h)
-                draw.rectangle([px1, py1, px2, py2], outline=(250, 204, 21), width=2)
-                draw.text((px1 + 4, max(4, py1 - 14)), f"ORANG {int(p.confidence * 100)}%", fill=(250, 204, 21))
-
             for idx, v in enumerate(evaluation.vehicles_in_zone):
                 is_alert = idx in evaluation.highlighted_indices
-                color = (239, 68, 68) if is_alert else (34, 197, 94)
-                width = 4 if is_alert else 2
+                color_rgb = (239, 68, 68) if is_alert else (249, 115, 22)
+                color_rgba = (*color_rgb, 240)
                 vx1, vy1, vx2, vy2 = int(v.x1 * w), int(v.y1 * h), int(v.x2 * w), int(v.y2 * h)
-                draw.rectangle([vx1, vy1, vx2, vy2], outline=color, width=width)
+
+                # Bila model tidak menghasilkan mask, gambar kotak standar
+                if v.mask is None or v.mask.shape != (h, w):
+                    draw.rectangle([vx1, vy1, vx2, vy2], outline=color_rgba, width=4 if is_alert else 2)
+
                 tag = v.class_name.upper()
                 if is_alert and evaluation.sub_type == "moved":
                     tag = f"{tag} BERGERAK"
                 elif is_alert and evaluation.sub_type == "entered":
                     tag = f"{tag} MASUK"
-                draw.text((vx1 + 4, max(4, vy1 - 14)), f"{tag} {int(v.confidence * 100)}%", fill=color)
+                label = f"{tag} {int(v.confidence * 100)}%"
+                tb = draw.textbbox((0, 0), label)
+                tw, th = tb[2] - tb[0], tb[3] - tb[1]
+                ly1 = max(0, vy1 - th - 8)
+                ly2 = ly1 + th + 8
+                lx2 = min(w, vx1 + tw + 12)
+                draw.rectangle([vx1, ly1, lx2, ly2], fill=color_rgba)
+                draw.text((vx1 + 6, ly1 + 4), label, fill=(255, 255, 255, 255))
 
+            rgb = Image.alpha_composite(base, overlay).convert("RGB")
             rgb.save(image_path, format="JPEG", quality=88)
     except Exception as exc:
         print(f"[vehicle-ai] gagal menggambar anotasi snapshot: {exc}", flush=True)
