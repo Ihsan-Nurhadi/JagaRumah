@@ -1121,6 +1121,15 @@ function DeviceOnvifAlertSection({ deviceId, hasStream }: { deviceId: string; ha
         </Button>
       </div>
 
+      {settingsQuery.status === "galat" && (
+        <div className="border-destructive/40 bg-destructive/10 text-destructive flex items-center justify-between gap-3 rounded-lg border p-3 text-sm">
+          <span>Gagal memuat pengaturan deteksi: {settingsQuery.error}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => settingsQuery.reload()}>
+            Coba lagi
+          </Button>
+        </div>
+      )}
+
       {settingsQuery.status === "siap" && settingsQuery.data && (
         <div className="border-border bg-card flex flex-col gap-4 rounded-lg border p-4">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">

@@ -27,7 +27,7 @@ COCO_VEHICLE_CLASSES: dict[int, str] = {
 }
 TRACKED_CLASS_IDS = {COCO_PERSON_ID, *COCO_VEHICLE_CLASSES.keys()}
 
-VEHICLE_MODEL_PATH = os.environ.get("VEHICLE_MODEL_PATH", "/app/models/yolo11n.onnx")
+VEHICLE_MODEL_PATH = os.environ.get("VEHICLE_MODEL_PATH", "/app/models/yolo11s.onnx")
 ONNX_INTRA_THREADS = int(os.environ.get("ONNX_INTRA_THREADS", "1"))
 VEHICLE_CONF_THRESHOLD = float(os.environ.get("VEHICLE_CONF_THRESHOLD", "0.25"))
 VEHICLE_RECHECK_CONF_THRESHOLD = float(os.environ.get("VEHICLE_RECHECK_CONF_THRESHOLD", "0.18"))
@@ -204,7 +204,7 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
 
 class YoloOnnxDetector:
     """
-    Detektor ringan YOLO11n / YOLOv8n berbasis ONNX Runtime CPU.
+    Detektor YOLO11s / YOLOv8s berbasis ONNX Runtime CPU.
     Dikonfigurasi khusus agar hemat CPU & RAM pada VPS 2 vCPU (~100-150 MB RAM).
     """
 
