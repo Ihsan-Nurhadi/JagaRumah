@@ -28,6 +28,15 @@ COCO_VEHICLE_CLASSES: dict[int, str] = {
 TRACKED_CLASS_IDS = {COCO_PERSON_ID, *COCO_VEHICLE_CLASSES.keys()}
 
 VEHICLE_MODEL_PATH = os.environ.get("VEHICLE_MODEL_PATH", "/app/models/yolo11s.onnx")
+CUSTOM_VEHICLE_MODEL_PATH = os.environ.get("CUSTOM_VEHICLE_MODEL_PATH", "/app/models/vehicles_yolo11s.onnx")
+CUSTOM_VEHICLE_CLASSES: dict[int, str] = {
+    0: "ambulance",
+    1: "bus",
+    2: "car",
+    3: "motorcycle",
+    4: "truck",
+}
+CUSTOM_CLASS_ID_OFFSET = 1000
 ONNX_INTRA_THREADS = int(os.environ.get("ONNX_INTRA_THREADS", "1"))
 VEHICLE_CONF_THRESHOLD = float(os.environ.get("VEHICLE_CONF_THRESHOLD", "0.25"))
 VEHICLE_RECHECK_CONF_THRESHOLD = float(os.environ.get("VEHICLE_RECHECK_CONF_THRESHOLD", "0.18"))
@@ -202,90 +211,126 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
     return keep
 
 
+def is_vehicle_detection(det: Detection) -> bool:
+    return det.class_id in COCO_VEHICLE_CLASSES or det.class_id >= CUSTOM_CLASS_ID_OFFSET
+
+
 class YoloOnnxDetector:
     """
-    Detektor YOLO11s / YOLOv8s berbasis ONNX Runtime CPU.
+    Detektor YOLO11s berbasis ONNX Runtime CPU.
     Dikonfigurasi khusus agar hemat CPU & RAM pada VPS 2 vCPU (~100-150 MB RAM).
+    Mendukung mode hybrid: model COCO terpasang untuk deteksi 'person' dan model
+    kustom (jika tersedia) untuk deteksi kendaraan.
     """
 
-    def __init__(self, model_path: str = VEHICLE_MODEL_PATH) -> None:
+    def __init__(
+        self,
+        model_path: str = VEHICLE_MODEL_PATH,
+        custom_vehicle_model_path: str = CUSTOM_VEHICLE_MODEL_PATH,
+    ) -> None:
         self.model_path = Path(model_path)
+        self.custom_vehicle_model_path = Path(custom_vehicle_model_path)
         self.session: Any = None
         self.input_name: str = ""
         self.input_height: int = 640
         self.input_width: int = 640
+        self.vehicle_session: Any = None
+        self.vehicle_input_name: str = ""
+        self.vehicle_input_height: int = 416
+        self.vehicle_input_width: int = 416
         self._load()
 
     @property
     def available(self) -> bool:
-        return self.session is not None
+        return self.session is not None or self.vehicle_session is not None
+
+    def _create_session(self, path: Path, label: str, default_size: int) -> tuple[Any, str, int, int]:
+        if ort is None or not path.exists():
+            return None, "", default_size, default_size
+        try:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = max(1, ONNX_INTRA_THREADS)
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            session = ort.InferenceSession(
+                str(path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            inp = session.get_inputs()[0]
+            in_name = inp.name
+            in_h, in_w = default_size, default_size
+            if len(inp.shape) == 4:
+                if isinstance(inp.shape[2], int):
+                    in_h = int(inp.shape[2])
+                if isinstance(inp.shape[3], int):
+                    in_w = int(inp.shape[3])
+            print(
+                f"[vehicle-ai] model {label} {path.name} dimuat (input={in_w}x{in_h}, threads={ONNX_INTRA_THREADS})",
+                flush=True,
+            )
+            return session, in_name, in_h, in_w
+        except Exception as exc:
+            print(f"[vehicle-ai] gagal memuat model ONNX {label} ({path}): {exc}", flush=True)
+            return None, "", default_size, default_size
 
     def _load(self) -> None:
         if ort is None:
             print("[vehicle-ai] onnxruntime belum terinstal, deteksi kendaraan AI dinonaktifkan.", flush=True)
             return
         if not self.model_path.exists():
-            print(f"[vehicle-ai] model tidak ditemukan di {self.model_path}, deteksi kendaraan AI dinonaktifkan.", flush=True)
-            return
-        try:
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = max(1, ONNX_INTRA_THREADS)
-            opts.inter_op_num_threads = 1
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            self.session = ort.InferenceSession(
-                str(self.model_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
+            print(f"[vehicle-ai] model tidak ditemukan di {self.model_path}, deteksi person/COCO dinonaktifkan.", flush=True)
+        else:
+            self.session, self.input_name, self.input_height, self.input_width = self._create_session(
+                self.model_path, "COCO", 640
             )
-            inp = self.session.get_inputs()[0]
-            self.input_name = inp.name
-            if len(inp.shape) == 4:
-                if isinstance(inp.shape[2], int):
-                    self.input_height = int(inp.shape[2])
-                if isinstance(inp.shape[3], int):
-                    self.input_width = int(inp.shape[3])
-            print(
-                f"[vehicle-ai] model {self.model_path.name} dimuat (input={self.input_width}x{self.input_height}, threads={ONNX_INTRA_THREADS})",
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"[vehicle-ai] gagal memuat model ONNX: {exc}", flush=True)
-            self.session = None
+        if self.custom_vehicle_model_path.exists():
+            (
+                self.vehicle_session,
+                self.vehicle_input_name,
+                self.vehicle_input_height,
+                self.vehicle_input_width,
+            ) = self._create_session(self.custom_vehicle_model_path, "kendaraan-kustom", 416)
 
-    def detect(self, image_path: Path, vehicle_conf_threshold: float | None = None) -> list[Detection]:
-        if not self.available or not image_path.exists():
-            return []
+    @staticmethod
+    def _preprocess(rgb: Image.Image, in_w: int, in_h: int) -> tuple[np.ndarray, float, int, int]:
+        orig_w, orig_h = rgb.size
+        scale = min(in_w / orig_w, in_h / orig_h)
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+        pad_x = (in_w - new_w) // 2
+        pad_y = (in_h - new_h) // 2
 
-        with Image.open(image_path) as img:
-            rgb = img.convert("RGB")
-            orig_w, orig_h = rgb.size
-            if orig_w <= 0 or orig_h <= 0:
-                return []
+        resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        canvas = Image.new("RGB", (in_w, in_h), (114, 114, 114))
+        canvas.paste(resized, (pad_x, pad_y))
 
-            in_w = self.input_width
-            in_h = self.input_height
-            scale = min(in_w / orig_w, in_h / orig_h)
-            new_w = max(1, int(round(orig_w * scale)))
-            new_h = max(1, int(round(orig_h * scale)))
-            pad_x = (in_w - new_w) // 2
-            pad_y = (in_h - new_h) // 2
+        arr = np.asarray(canvas, dtype=np.float32) / 255.0
+        tensor = np.transpose(arr, (2, 0, 1))[None, ...]
+        return tensor, scale, pad_x, pad_y
 
-            resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
-            canvas = Image.new("RGB", (in_w, in_h), (114, 114, 114))
-            canvas.paste(resized, (pad_x, pad_y))
-
-            arr = np.asarray(canvas, dtype=np.float32) / 255.0
-            tensor = np.transpose(arr, (2, 0, 1))[None, ...]
-
-        outputs = self.session.run(None, {self.input_name: tensor})
+    @staticmethod
+    def _run_yolo(
+        session: Any,
+        input_name: str,
+        in_w: int,
+        in_h: int,
+        rgb: Image.Image,
+        min_cols: int,
+        allowed_class_names: dict[int, str],
+        thresholds: dict[int, float],
+        class_id_offset: int = 0,
+    ) -> list[Detection]:
+        orig_w, orig_h = rgb.size
+        tensor, scale, pad_x, pad_y = YoloOnnxDetector._preprocess(rgb, in_w, in_h)
+        outputs = session.run(None, {input_name: tensor})
         pred = outputs[0]
         if pred.ndim == 3:
             pred = pred[0]
-        # Format standar YOLOv8/YOLO11 adalah (84, 8400) -> transpose ke (8400, 84)
+        # Format standar YOLOv8/YOLO11 adalah (4+nc, N) -> transpose ke (N, 4+nc)
         if pred.shape[0] < pred.shape[1]:
             pred = pred.T
-
-        if pred.shape[1] < 84:
+        if pred.shape[1] < min_cols:
             return []
 
         boxes_xywh = pred[:, :4]
@@ -293,13 +338,9 @@ class YoloOnnxDetector:
         class_ids = np.argmax(class_scores, axis=1)
         confidences = class_scores[np.arange(len(class_ids)), class_ids]
 
-        # Gunakan ambang terpisah: person lebih ketat (0.50) agar jok motor tidak dikira orang,
-        # sedangkan kendaraan mengizinkan skor re-check (0.18) agar motor hitam sudut tinggi lebih stabil.
-        eff_vehicle_thresh = float(vehicle_conf_threshold) if vehicle_conf_threshold is not None else VEHICLE_CONF_THRESHOLD
-        min_vehicle_conf = min(eff_vehicle_thresh, VEHICLE_RECHECK_CONF_THRESHOLD)
-        is_person_valid = (class_ids == COCO_PERSON_ID) & (confidences >= PERSON_CONF_THRESHOLD)
-        is_vehicle_valid = np.isin(class_ids, list(COCO_VEHICLE_CLASSES.keys())) & (confidences >= min_vehicle_conf)
-        mask = is_person_valid | is_vehicle_valid
+        mask = np.zeros(len(class_ids), dtype=bool)
+        for cid, thresh in thresholds.items():
+            mask |= (class_ids == cid) & (confidences >= thresh)
         if not np.any(mask):
             return []
 
@@ -307,7 +348,6 @@ class YoloOnnxDetector:
         class_ids = class_ids[mask]
         confidences = confidences[mask]
 
-        # Konversi cx, cy, w, h -> x1, y1, x2, y2 pada skala letterbox
         cx = boxes_xywh[:, 0]
         cy = boxes_xywh[:, 1]
         bw = boxes_xywh[:, 2]
@@ -319,17 +359,16 @@ class YoloOnnxDetector:
 
         xyxy = np.stack([x1, y1, x2, y2], axis=1)
         detections: list[Detection] = []
-
         for cid in np.unique(class_ids):
             cid_int = int(cid)
             idx = np.where(class_ids == cid)[0]
             kept = _nms(xyxy[idx], confidences[idx], VEHICLE_NMS_IOU)
-            name = "person" if cid_int == COCO_PERSON_ID else COCO_VEHICLE_CLASSES.get(cid_int, "vehicle")
+            name = allowed_class_names.get(cid_int, "vehicle")
             for k in kept:
                 b = xyxy[idx[k]]
                 detections.append(
                     Detection(
-                        class_id=cid_int,
+                        class_id=class_id_offset + cid_int,
                         class_name=name,
                         confidence=float(confidences[idx[k]]),
                         x1=float(b[0]),
@@ -338,8 +377,60 @@ class YoloOnnxDetector:
                         y2=float(b[3]),
                     )
                 )
-
         return detections
+
+    def detect(self, image_path: Path, vehicle_conf_threshold: float | None = None) -> list[Detection]:
+        if not self.available or not image_path.exists():
+            return []
+
+        with Image.open(image_path) as img:
+            rgb = img.convert("RGB")
+            orig_w, orig_h = rgb.size
+            if orig_w <= 0 or orig_h <= 0:
+                return []
+
+            eff_vehicle_thresh = float(vehicle_conf_threshold) if vehicle_conf_threshold is not None else VEHICLE_CONF_THRESHOLD
+            min_vehicle_conf = min(eff_vehicle_thresh, VEHICLE_RECHECK_CONF_THRESHOLD)
+            detections: list[Detection] = []
+
+            if self.session is not None:
+                coco_thresholds: dict[int, float] = {COCO_PERSON_ID: PERSON_CONF_THRESHOLD}
+                coco_names: dict[int, str] = {COCO_PERSON_ID: "person"}
+                # Jika model kendaraan kustom belum ada, fallback ke deteksi kendaraan COCO bawaan
+                if self.vehicle_session is None:
+                    for cid, cname in COCO_VEHICLE_CLASSES.items():
+                        coco_thresholds[cid] = min_vehicle_conf
+                        coco_names[cid] = cname
+                detections.extend(
+                    self._run_yolo(
+                        self.session,
+                        self.input_name,
+                        self.input_width,
+                        self.input_height,
+                        rgb,
+                        84,
+                        coco_names,
+                        coco_thresholds,
+                    )
+                )
+
+            if self.vehicle_session is not None:
+                custom_thresholds = {cid: min_vehicle_conf for cid in CUSTOM_VEHICLE_CLASSES}
+                detections.extend(
+                    self._run_yolo(
+                        self.vehicle_session,
+                        self.vehicle_input_name,
+                        self.vehicle_input_width,
+                        self.vehicle_input_height,
+                        rgb,
+                        4 + len(CUSTOM_VEHICLE_CLASSES),
+                        CUSTOM_VEHICLE_CLASSES,
+                        custom_thresholds,
+                        class_id_offset=CUSTOM_CLASS_ID_OFFSET,
+                    )
+                )
+
+            return detections
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -396,7 +487,7 @@ class ParkedVehicleTracker:
             return
         vehicles = [
             d for d in detections
-            if d.class_id in COCO_VEHICLE_CLASSES
+            if is_vehicle_detection(d)
             and d.confidence >= conf_threshold
             and box_in_zone(d, parking_zone)
         ]
@@ -419,7 +510,7 @@ class ParkedVehicleTracker:
         # Semua kandidat kendaraan (termasuk skor re-check 0.18 untuk menjaga baseline tetap stabil)
         all_vehicles = [
             d for d in detections
-            if d.class_id in COCO_VEHICLE_CLASSES and box_in_zone(d, parking_zone)
+            if is_vehicle_detection(d) and box_in_zone(d, parking_zone)
         ]
         strong_vehicles = [d for d in all_vehicles if d.confidence >= conf_threshold]
         persons = [
