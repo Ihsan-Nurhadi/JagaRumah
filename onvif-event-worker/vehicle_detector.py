@@ -212,7 +212,8 @@ class YoloOnnxDetector:
         self.model_path = Path(model_path)
         self.session: Any = None
         self.input_name: str = ""
-        self.input_size: int = 640
+        self.input_height: int = 640
+        self.input_width: int = 640
         self._load()
 
     @property
@@ -238,10 +239,13 @@ class YoloOnnxDetector:
             )
             inp = self.session.get_inputs()[0]
             self.input_name = inp.name
-            if len(inp.shape) == 4 and isinstance(inp.shape[2], int):
-                self.input_size = int(inp.shape[2])
+            if len(inp.shape) == 4:
+                if isinstance(inp.shape[2], int):
+                    self.input_height = int(inp.shape[2])
+                if isinstance(inp.shape[3], int):
+                    self.input_width = int(inp.shape[3])
             print(
-                f"[vehicle-ai] model {self.model_path.name} dimuat (input={self.input_size}, threads={ONNX_INTRA_THREADS})",
+                f"[vehicle-ai] model {self.model_path.name} dimuat (input={self.input_width}x{self.input_height}, threads={ONNX_INTRA_THREADS})",
                 flush=True,
             )
         except Exception as exc:
@@ -258,15 +262,16 @@ class YoloOnnxDetector:
             if orig_w <= 0 or orig_h <= 0:
                 return []
 
-            size = self.input_size
-            scale = min(size / orig_w, size / orig_h)
+            in_w = self.input_width
+            in_h = self.input_height
+            scale = min(in_w / orig_w, in_h / orig_h)
             new_w = max(1, int(round(orig_w * scale)))
             new_h = max(1, int(round(orig_h * scale)))
-            pad_x = (size - new_w) // 2
-            pad_y = (size - new_h) // 2
+            pad_x = (in_w - new_w) // 2
+            pad_y = (in_h - new_h) // 2
 
             resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
-            canvas = Image.new("RGB", (size, size), (114, 114, 114))
+            canvas = Image.new("RGB", (in_w, in_h), (114, 114, 114))
             canvas.paste(resized, (pad_x, pad_y))
 
             arr = np.asarray(canvas, dtype=np.float32) / 255.0
