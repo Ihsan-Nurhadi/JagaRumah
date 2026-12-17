@@ -37,6 +37,7 @@ CUSTOM_VEHICLE_CLASSES: dict[int, str] = {
     4: "truck",
 }
 CUSTOM_CLASS_ID_OFFSET = 1000
+ENABLE_COCO_PERSON_YOLO = os.environ.get("ENABLE_COCO_PERSON_YOLO", "false").strip().lower() in {"1", "true", "yes"}
 ONNX_INTRA_THREADS = int(os.environ.get("ONNX_INTRA_THREADS", "1"))
 VEHICLE_CONF_THRESHOLD = float(os.environ.get("VEHICLE_CONF_THRESHOLD", "0.25"))
 VEHICLE_RECHECK_CONF_THRESHOLD = float(os.environ.get("VEHICLE_RECHECK_CONF_THRESHOLD", "0.18"))
@@ -278,12 +279,6 @@ class YoloOnnxDetector:
         if ort is None:
             print("[vehicle-ai] onnxruntime belum terinstal, deteksi kendaraan AI dinonaktifkan.", flush=True)
             return
-        if not self.model_path.exists():
-            print(f"[vehicle-ai] model tidak ditemukan di {self.model_path}, deteksi person/COCO dinonaktifkan.", flush=True)
-        else:
-            self.session, self.input_name, self.input_height, self.input_width = self._create_session(
-                self.model_path, "COCO", 640
-            )
         if self.custom_vehicle_model_path.exists():
             (
                 self.vehicle_session,
@@ -291,6 +286,17 @@ class YoloOnnxDetector:
                 self.vehicle_input_height,
                 self.vehicle_input_width,
             ) = self._create_session(self.custom_vehicle_model_path, "kendaraan-kustom", 416)
+
+        if not ENABLE_COCO_PERSON_YOLO and self.vehicle_session is not None:
+            print("[vehicle-ai] mode ringan: hanya memakai model kendaraan kustom (YOLO person COCO dinonaktifkan).", flush=True)
+            return
+
+        if not self.model_path.exists():
+            print(f"[vehicle-ai] model tidak ditemukan di {self.model_path}, deteksi person/COCO dinonaktifkan.", flush=True)
+        else:
+            self.session, self.input_name, self.input_height, self.input_width = self._create_session(
+                self.model_path, "COCO", 640
+            )
 
     @staticmethod
     def _preprocess(rgb: Image.Image, in_w: int, in_h: int) -> tuple[np.ndarray, float, int, int]:
